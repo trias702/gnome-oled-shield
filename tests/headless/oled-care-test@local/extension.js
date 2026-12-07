@@ -8,7 +8,9 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const UUID = 'oled-care@asplund.kim';
 const sleep = ms => new Promise(r => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { r(); return GLib.SOURCE_REMOVE; }));
-let pass = 0, fail = 0, started = false;
+let pass = 0, fail = 0, started = false, enableCalls = 0;
+// Pixel shift offset seen while GNOME's login animation was still running
+const boot = {startingUp: false, atEnable: null, atComplete: null};
 function check(name, cond, extra = '') {
     if (cond) { pass++; console.log(`OLEDTEST PASS ${name}`); }
     else { fail++; console.log(`OLEDTEST FAIL ${name} ${extra}`); }
@@ -18,8 +20,18 @@ const findOverlay = () => Main.layoutManager.uiGroup.get_children().find(a => a.
 export default class OledCareTests extends Extension {
     enable() {
         // The shell re-enables later extensions when an earlier one is toggled
+        enableCalls++;
         if (started) return;
         started = true;
+        const ui = Main.layoutManager.uiGroup;
+        boot.startingUp = Main.layoutManager._startingUp;
+        boot.atEnable = [ui.translation_x, ui.translation_y];
+        if (boot.startingUp) {
+            const id = Main.layoutManager.connect('startup-complete', () => {
+                Main.layoutManager.disconnect(id);
+                boot.atComplete = [ui.translation_x, ui.translation_y];
+            });
+        }
         this._run()
             .catch(e => { fail++; console.log(`OLEDTEST FAIL exception ${e}\n${e.stack}`); })
             .finally(() => console.log(`OLEDTEST DONE pass=${pass} fail=${fail}`));
@@ -56,7 +68,72 @@ export default class OledCareTests extends Extension {
             if (steps.some((p, i) => i > 0 && dist(p, steps[i - 1]) !== 1)) { pathOk = false; pathWhy += ` r${r}:jump`; }
         }
         check('pixel-shift-path-covers-square-in-1px-steps', pathOk, pathWhy);
-        const path4 = PS.buildShiftPath(4);
+
+        // With taskbar/dock edges: never towards them, still 1 px steps,
+        // every allowed offset once, home included
+        let edgeOk = true, edgeWhy = '';
+        for (let r = 1; r <= 10; r++) {
+            for (let mask = 1; mask < 16; mask++) {
+                const e = {top: !!(mask & 1), bottom: !!(mask & 2), left: !!(mask & 4), right: !!(mask & 8)};
+                const path = PS.buildShiftPath(r, e);
+                const w = (e.left ? 0 : r) + (e.right ? 0 : r) + 1, h = (e.top ? 0 : r) + (e.bottom ? 0 : r) + 1;
+                const keys = new Set(path.map(p => `${p.x},${p.y}`));
+                const cycle = PS.cycleLength(path);
+                const steps = [...Array(cycle + 1).keys()].map(i => PS.positionForStep(path, i));
+                const tag = ` r${r}m${mask}`;
+                if (path.length !== w * h || keys.size !== path.length || !keys.has('0,0')) { edgeOk = false; edgeWhy += `${tag}:count`; }
+                if (path.some(p => (e.bottom && p.y > 0) || (e.top && p.y < 0) || (e.left && p.x < 0) || (e.right && p.x > 0) ||
+                    Math.abs(p.x) > r || Math.abs(p.y) > r)) { edgeOk = false; edgeWhy += `${tag}:direction`; }
+                if (path.length > 1 && steps.some((p, i) => i > 0 && dist(p, steps[i - 1]) !== 1)) { edgeOk = false; edgeWhy += `${tag}:jump`; }
+            }
+        }
+        check('pixel-shift-never-towards-taskbar-edges', edgeOk, edgeWhy.slice(0, 200));
+
+        // The walk the extension uses right now (depends on which taskbars
+        // and docks are running and where)
+        const livePath = r => PS.buildShiftPath(r, PS.detectProtectedEdges());
+        let path4 = livePath(4);
+        const backdrop = () => global.stage.get_children().find(a => a.name === 'oled-care-pixel-shift-backdrop');
+
+        // Boot: no offset while the login animation runs (its startup
+        // background would show in the uncovered strip), then the saved
+        // position (step 10, preset by the harness) shortly after
+        console.log(`OLEDDIAG boot startingUp=${boot.startingUp} atEnable=${boot.atEnable} atComplete=${boot.atComplete}`);
+        // Only observable if this driver loaded before the animation ended
+        // (not always, on a loaded machine); the harness also checks the
+        // order from the shell log, which does not depend on that
+        if (boot.startingUp) {
+            check('pixel-shift-waits-for-login-animation', boot.atEnable?.join() === '0,0' && boot.atComplete?.join() === '0,0',
+                `atEnable=${boot.atEnable} atComplete=${boot.atComplete}`);
+        }
+        const bootPos = PS.positionForStep(path4, 10);
+        for (let i = 0; i < 40 && !(ui.translation_x === bootPos.x && ui.translation_y === bootPos.y); i++)
+            await sleep(250);
+        check('pixel-shift-starts-after-login-animation', ui.translation_x === bootPos.x && ui.translation_y === bootPos.y,
+            `t=${ui.translation_x},${ui.translation_y} want=${bootPos.x},${bootPos.y}`);
+
+        // --- which panel / dock extensions share the shell with us
+        const DTP = 'dash-to-panel@jderose9.github.com';
+        const active = uuid => Main.extensionManager.lookup(uuid)?.state === 1;
+        const dtpActive = active(DTP);
+        const dockActive = active('ubuntu-dock@ubuntu.com') || active('dash-to-dock@micxgx.gmail.com');
+        const dockSchema = Gio.SettingsSchemaSource.get_default().lookup('org.gnome.shell.extensions.dash-to-dock', true);
+        const dock = dockSchema ? new Gio.Settings({settings_schema: dockSchema}) : null;
+        console.log(`OLEDDIAG scenario dash-to-panel=${dtpActive} dock=${dockActive}`);
+        if (dockActive) {
+            // Dock moved to the bottom, as with Settings > Ubuntu Desktop > Dock position
+            dock.set_string('dock-position', 'BOTTOM');
+            await sleep(1500);
+        }
+
+        // Taskbars/docks with edge indicators: Dash to Panel (bottom by
+        // default) and the dock (moved to the bottom above). The stock top
+        // bar is not protected.
+        const edges = PS.detectProtectedEdges();
+        const wantBottom = dtpActive || dockActive;
+        check('pixel-shift-detects-taskbar-edges', edges.bottom === wantBottom && !edges.top && !edges.left && !edges.right,
+            JSON.stringify(edges));
+        path4 = livePath(4);
 
         // Short timers so the run finishes quickly. The walk resumes from the
         // saved step when the shift restarts (interval change).
@@ -89,14 +166,6 @@ export default class OledCareTests extends Extension {
         await sleep(300);
         check('indicator-shown-again', ind && ind.container.visible && ind.container.is_mapped(), `visible=${ind?.container.visible} mapped=${ind?.container.is_mapped()}`);
 
-        // --- which panel / dock extensions share the shell with us
-        const DTP = 'dash-to-panel@jderose9.github.com';
-        const active = uuid => Main.extensionManager.lookup(uuid)?.state === 1;
-        const dtpActive = active(DTP);
-        const dockActive = active('ubuntu-dock@ubuntu.com') || active('dash-to-dock@micxgx.gmail.com');
-        const dockSchema = Gio.SettingsSchemaSource.get_default().lookup('org.gnome.shell.extensions.dash-to-dock', true);
-        const dock = dockSchema ? new Gio.Settings({settings_schema: dockSchema}) : null;
-        console.log(`OLEDDIAG scenario dash-to-panel=${dtpActive} dock=${dockActive}`);
         const workArea = () => global.display.get_workspace_manager().get_active_workspace().get_work_area_for_monitor(Main.layoutManager.primaryIndex);
         const mon = Main.layoutManager.primaryMonitor;
         const pointerTo = (x, y) => { lastInput = Date.now(); ptr.notify_absolute_motion(GLib.get_monotonic_time(), x, y); };
@@ -107,11 +176,6 @@ export default class OledCareTests extends Extension {
                 await sleep(30);
             }
         };
-        if (dockActive) {
-            // Dock moved to the bottom, as with Settings > Ubuntu Desktop > Dock position
-            dock.set_string('dock-position', 'BOTTOM');
-            await sleep(1500);
-        }
         Main.overview.hide();
         await sleep(800);
 
@@ -295,10 +359,38 @@ export default class OledCareTests extends Extension {
         check('pixel-shift-steps-1px-along-path', ui.translation_x === next.x && ui.translation_y === next.y && dist(next, resumed) === 1,
             `t=${ui.translation_x},${ui.translation_y} want=${next.x},${next.y}`);
         check('pixel-shift-step-saved', settings.get_int('pixel-shift-step') === 11, `step=${settings.get_int('pixel-shift-step')}`);
+        check('pixel-shift-live-offset-respects-taskbar', !wantBottom || ui.translation_y <= 0, `ty=${ui.translation_y}`);
+        // The uncovered edge strip must be painted by a real black actor
+        // behind the shifted UI group, not left to the stage clear
+        const kids = global.stage.get_children();
+        const bd = backdrop();
+        const c = bd?.background_color;
+        check('pixel-shift-black-backdrop-behind-desktop',
+            bd && kids.indexOf(bd) === kids.indexOf(ui) - 1 && bd.width === global.stage.width && bd.height === global.stage.height &&
+            bd.translation_x === 0 && bd.translation_y === 0 && c.red === 0 && c.green === 0 && c.blue === 0 && c.alpha === 255,
+            `found=${!!bd} index=${kids.indexOf(bd)} ui=${kids.indexOf(ui)} size=${bd?.width}x${bd?.height} color=${c?.red},${c?.green},${c?.blue},${c?.alpha}`);
+        // Panels must reserve the same space whether or not the desktop is
+        // shifted: force GNOME to recalculate while shifted, then compare
+        // with pixel shift off
+        const waNow = () => { const a = global.workspace_manager.get_active_workspace().get_work_area_for_monitor(Main.layoutManager.primaryIndex); return `${a.x},${a.y} ${a.width}x${a.height}`; };
+        const shiftedBy = `${ui.translation_x},${ui.translation_y}`;
+        Main.layoutManager._queueUpdateRegions();
+        await sleep(500);
+        const waShifted = waNow();
+        settings.set_boolean('pixel-shift-enabled', false);
+        await sleep(300);
+        Main.layoutManager._queueUpdateRegions();
+        await sleep(500);
+        const waUnshifted = waNow();
+        settings.set_boolean('pixel-shift-enabled', true);
+        await sleep(500);
+        check('pixel-shift-keeps-panel-reserved-space', shiftedBy !== '0,0' && waShifted === waUnshifted,
+            `shift=${shiftedBy} shifted=${waShifted} unshifted=${waUnshifted}`);
         settings.set_int('pixel-shift-amount', 2);
         await sleep(300);
-        check('pixel-shift-new-range-restarts-at-home', ui.translation_x === 0 && ui.translation_y === 0 && settings.get_int('pixel-shift-step') === 0,
-            `t=${ui.translation_x},${ui.translation_y} step=${settings.get_int('pixel-shift-step')}`);
+        const first2 = PS.positionForStep(livePath(2), 0);
+        check('pixel-shift-new-range-restarts-walk', ui.translation_x === first2.x && ui.translation_y === first2.y && settings.get_int('pixel-shift-step') === 0,
+            `t=${ui.translation_x},${ui.translation_y} want=${first2.x},${first2.y} step=${settings.get_int('pixel-shift-step')}`);
         settings.set_int('pixel-shift-amount', 4);
         settings.set_int('pixel-shift-step', 10);
         settings.set_int('pixel-shift-interval', 120);
@@ -307,10 +399,24 @@ export default class OledCareTests extends Extension {
         // --- disable cleans up everything
         settings.set_boolean('autohide-top-panel', true);
         await sleep(500);
-        Main.extensionManager.disableExtension(UUID);
+        // OLED Care is enabled first at login (it also runs on the lock
+        // screen). Turning it off must not make the shell restart the
+        // extensions after it: this driver, Dash to Panel, ArcMenu...
+        const mgr = Main.extensionManager;
+        const orderBefore = [...mgr._extensionOrder];
+        const activeBefore = orderBefore.filter(u => u !== UUID && mgr.lookup(u)?.state === 1);
+        const callsBefore = enableCalls;
+        mgr.disableExtension(UUID);
         await sleep(800);
+        check('disable-restarts-no-other-extension',
+            orderBefore.indexOf(UUID) < orderBefore.indexOf(this.uuid) && enableCalls === callsBefore &&
+            mgr._extensionOrder.join() === orderBefore.filter(u => u !== UUID).join(),
+            `before=${orderBefore.join(' ')} after=${mgr._extensionOrder.join(' ')} driverEnables=${enableCalls - callsBefore}`);
+        const stopped = activeBefore.filter(u => mgr.lookup(u)?.state !== 1);
+        check('disable-keeps-other-extensions-active', stopped.length === 0, `not active: ${stopped.map(u => `${u}=${mgr.lookup(u)?.state}`).join(' ')}`);
         check('disable-removes-indicator', !Main.panel.statusArea[UUID]);
         check('disable-resets-shift', ui.translation_x === 0 && ui.translation_y === 0);
+        check('disable-removes-backdrop', !backdrop());
         check('disable-restores-panel', Main.layoutManager.panelBox.height > 0 && Main.panel.translation_y === 0 && Main.layoutManager.panelBox.translation_y === 0);
         check('disable-restores-workarea', workArea().y === fullArea.y && workArea().height === fullArea.height,
             `work=${workArea().y}+${workArea().height} before=${fullArea.y}+${fullArea.height}`);

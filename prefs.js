@@ -370,7 +370,7 @@ export default class OledCarePreferences extends ExtensionPreferences {
             // Pixel shift range
             const shiftAmountRow = this.#createSpinButtonRow({
                 title: 'Maximum Shift',
-                subtitle: 'How far the screen may move in any direction, in pixels (1-10). Larger spreads wear more, but shows a thin black strip at one screen edge',
+                subtitle: 'How far the screen may move, in pixels (1-10). It never moves towards an edge with a taskbar or dock. Larger spreads wear more, but shows a thin black strip at one screen edge',
                 settingsKey: 'pixel-shift-amount',
                 min: 1,
                 max: 10,

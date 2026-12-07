@@ -139,6 +139,7 @@ export default class OledCareExtension extends BaseExtension {
     #overviewDashHiddenByUs;
     #extensionStateId;
     #extensionSwitchId;
+    #orderGuardId = null;
     #savedPanelHeight;
     #panelBarrier;
     #panelPressure;
@@ -234,6 +235,8 @@ export default class OledCareExtension extends BaseExtension {
 
             // Initialize settings
             this.#settings = this.getSettings();
+
+            this.#guardExtensionOrder();
 
             // Set up debug mode for metrics
             this.#debugMode = this.#settings?.get_boolean(OledCareExtension.DEBUG_MODE_KEY) ?? false;
@@ -1387,6 +1390,44 @@ export default class OledCareExtension extends BaseExtension {
      * right auto-hide method is always in use.
      * @private
      */
+    /**
+     * Keep turning OLED Care off from restarting other extensions.
+     *
+     * When an extension is turned off, GNOME first turns off every extension
+     * that was enabled after it, then turns them back on in the same order
+     * without marking them as off. OLED Care is enabled first at login
+     * because it is the only one that also runs on the lock screen, so
+     * turning it off restarted all of them: Dash to Panel, ArcMenu, the
+     * desktop icons... ArcMenu crashes when it is restarted before Dash to
+     * Panel this way, leaving the Super key grabbed until the next login.
+     *
+     * GNOME announces DEACTIVATING just before it works out which extensions
+     * come after the one being turned off, so moving OLED Care to the end of
+     * the order at that moment leaves nothing to restart. Nothing else about
+     * the order changes, so the lock screen still keeps OLED Care first and
+     * never restarts it.
+     */
+    #guardExtensionOrder() {
+        const manager = Main.extensionManager;
+        if (this.#orderGuardId !== null || !manager?.connect) return;
+        this.#orderGuardId = manager.connect('extension-state-changed', (_mgr, ext) => {
+            if (ext?.uuid !== this.uuid || ext.state !== ExtensionState.DEACTIVATING) return;
+            const order = manager._extensionOrder;
+            if (!Array.isArray(order)) return;
+            const index = order.indexOf(this.uuid);
+            if (index === -1 || index === order.length - 1) return;
+            order.splice(index, 1);
+            order.push(this.uuid);
+            this.#log('Moved to the end of the extension order so turning it off restarts no other extension');
+        });
+    }
+
+    #unguardExtensionOrder() {
+        if (this.#orderGuardId === null) return;
+        Main.extensionManager?.disconnect(this.#orderGuardId);
+        this.#orderGuardId = null;
+    }
+
     #watchOtherExtensions() {
         if (this.#extensionStateId !== null) return;
         this.#extensionStateId = Main.extensionManager.connect('extension-state-changed', (_mgr, ext) => {
@@ -1555,6 +1596,8 @@ export default class OledCareExtension extends BaseExtension {
             
             this.#log('Disabling OLED Care extension');
             this.#status = OledCareExtension.STATUS.DISABLED;
+
+            this.#unguardExtensionOrder();
 
             // Invalidate any in-flight async initialization from enable()
             this.#enableGeneration++;

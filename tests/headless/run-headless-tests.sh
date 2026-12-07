@@ -124,6 +124,10 @@ dbus-run-session -- bash -c '
     gsettings set org.gnome.shell.extensions.dash-to-dock dock-fixed true 2>/dev/null
     GSETTINGS_SCHEMA_DIR="$EXT_DIR/schemas" \
         gsettings set org.gnome.shell.extensions.oled-care debug-mode true
+    # A saved, non-zero pixel shift position, so a shift applied during the
+    # login animation would be visible to the test driver
+    GSETTINGS_SCHEMA_DIR="$EXT_DIR/schemas" \
+        gsettings set org.gnome.shell.extensions.oled-care pixel-shift-step 10
 
     gnome-shell --headless --wayland --no-x11 --virtual-monitor 1920x1080 \
         --wayland-display="$WAYLAND_NAME" >"$SHELL_LOG" 2>&1 &
@@ -152,6 +156,20 @@ STATUS=0
 echo
 echo "== In-shell checks"
 grep -h "OLEDTEST" "$SHELL_LOG" | sed -E 's/^.*(OLEDTEST .*)$/\1/' | tee "$RESULTS"
+
+# Pixel shift must not move the desktop until GNOME's login animation is
+# over. Checked from the shell log so it does not depend on when the test
+# driver loads: OLED Care's first "Pixel shift started" must come after the
+# shell's "GNOME Shell started" message (logged when the animation ends).
+WAITED=$(grep -n "Waiting for the login animation" "$SHELL_LOG" | head -1 | cut -d: -f1)
+SHELL_UP=$(grep -n "GNOME Shell started at" "$SHELL_LOG" | head -1 | cut -d: -f1)
+FIRST_SHIFT=$(grep -n "Pixel shift started:" "$SHELL_LOG" | head -1 | cut -d: -f1)
+if [ -n "$WAITED" ] && [ -n "$SHELL_UP" ] && [ -n "$FIRST_SHIFT" ] && [ "$FIRST_SHIFT" -gt "$SHELL_UP" ]; then
+    echo "OLEDTEST PASS boot-pixel-shift-after-login-animation (shell log)" | tee -a "$RESULTS"
+else
+    echo "OLEDTEST FAIL boot-pixel-shift-after-login-animation (shell log: waited=${WAITED:-none} shell-started=${SHELL_UP:-none} first-shift=${FIRST_SHIFT:-none})" | tee -a "$RESULTS"
+    STATUS=1
+fi
 
 if ! grep -q "OLEDTEST DONE" "$SHELL_LOG"; then
     echo "ERROR: test driver did not finish (timeout or shell crash)"

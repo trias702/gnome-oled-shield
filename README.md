@@ -7,7 +7,9 @@ An advanced GNOME extension to protect OLED displays from burn-in using various 
 - **Pixel Shift**: Slowly moves the whole screen around its normal position so static edges wear a
   band instead of a single line. It walks a square spiral out to a configurable distance (default
   4 px) and back, 1 px per step (default every 2 minutes), giving every offset equal time and
-  resuming where it left off after a restart
+  resuming where it left off after a restart. It never moves the desktop towards a screen edge that has
+  Dash to Panel or Ubuntu Dock / Dash to Dock on it, so their edge indicators (window lines, running dots)
+  stay visible; panels keep reserving exactly their own space while the desktop is shifted
 - **Pixel Refresh**: Performs full-screen rejuvenation routines to equalize pixel wear
 - **Screen Dimming**: Dims the whole screen after a period of inactivity
 - **Unfocused Window Dimming**: Dims every window except the one you are using
